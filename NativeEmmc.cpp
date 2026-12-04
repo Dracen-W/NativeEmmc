@@ -1176,9 +1176,10 @@ IOReturn NativeEmmcBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
     const uint64_t t0 = emmcNowUs();
     IOLockLock(gControllerLock);
     emmcEnsureClockOn(gControllerBase);
-    __atomic_store_n(&gEmmcActiveSpinBudget,
-                     isHighPrio ? static_cast<uint32_t>(CONFIG_XNU_DW_EMMC_PM_UI_SPIN_POLLS) : 0U,
-                     __ATOMIC_RELAXED);
+    const uint32_t spinBudget = emmcPmEnabled()
+        ? (isHighPrio ? static_cast<uint32_t>(CONFIG_XNU_DW_EMMC_PM_UI_SPIN_POLLS) : 0U)
+        : static_cast<uint32_t>(kSpinPolls);
+    __atomic_store_n(&gEmmcActiveSpinBudget, spinBudget, __ATOMIC_RELAXED);
     bool attemptDma = useDma;
     for (unsigned attempt = 0; attempt < 4; ++attempt) {
       failure = 0;
