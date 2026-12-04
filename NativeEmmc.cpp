@@ -82,6 +82,7 @@ constexpr uint32_t kDmaMaxBlocks = 512; // 256 KiB physically contiguous <4 GiB 
 constexpr uint32_t kDmaMaxBytes = kDmaMaxBlocks * 512;
 
 constexpr uint32_t MSDC_CFG_MODE = 1U << 0;
+constexpr uint32_t MSDC_CFG_CKPDN = 1U << 1;
 constexpr uint32_t MSDC_CFG_RST = 1U << 2;
 constexpr uint32_t MSDC_CFG_PIO = 1U << 3;
 constexpr uint32_t MSDC_INT_CMDRDY = 1U << 8;
@@ -163,10 +164,76 @@ static inline uint64_t emmcNowUs()
   return ns / 1000ULL;
 }
 
+#ifndef CONFIG_XNU_DW_EMMC_PM_CLK_GATE
+#define CONFIG_XNU_DW_EMMC_PM_CLK_GATE 1
+#endif
+#ifndef CONFIG_XNU_DW_EMMC_PM_IDLE_MS
+#define CONFIG_XNU_DW_EMMC_PM_IDLE_MS 50
+#endif
+#ifndef CONFIG_XNU_DW_EMMC_PM_UI_SPIN_POLLS
+#define CONFIG_XNU_DW_EMMC_PM_UI_SPIN_POLLS 128
+#endif
+
+extern "C" int merlinx_dvfs_current_qos_tier(void) __attribute__((weak));
+
+static volatile uint32_t gEmmcActiveSpinBudget = CONFIG_XNU_DW_EMMC_PM_UI_SPIN_POLLS;
+static volatile uint32_t gEmmcHighPrioInFlight = 0;
+static volatile uint64_t gEmmcLastIoUs = 0;
+static volatile bool     gEmmcClkGated = false;
+static bool              gEmmcPmEnabled = (CONFIG_XNU_DW_EMMC_PM_CLK_GATE != 0);
+static bool              gEmmcPmChecked = false;
+
+static bool emmcPmEnabled()
+{
+  if (!gEmmcPmChecked) {
+    unsigned val = gEmmcPmEnabled ? 1U : 0U;
+    if (PE_parse_boot_argn("emmc-pm", &val, sizeof(val))) {
+      gEmmcPmEnabled = (val != 0U);
+    }
+    gEmmcPmChecked = true;
+  }
+  return gEmmcPmEnabled;
+}
+
+static void emmcEnsureClockOn(uintptr_t base)
+{
+  if (!base || !gEmmcClkGated) {
+    return;
+  }
+  write32(base, MSDC_CFG, read32(base, MSDC_CFG) | MSDC_CFG_CKPDN);
+  for (unsigned i = 0; i < 10000U; ++i) {
+    if ((read32(base, MSDC_CFG) & MSDC_CFG_CKSTB) != 0U) {
+      break;
+    }
+    IODelay(1);
+  }
+  gEmmcClkGated = false;
+}
+
+static void emmcGateClockIfIdle(uintptr_t base)
+{
+  if (!base || !emmcPmEnabled() || gEmmcClkGated) {
+    return;
+  }
+  const uint64_t now = emmcNowUs();
+  const uint64_t last = __atomic_load_n(&gEmmcLastIoUs, __ATOMIC_RELAXED);
+  if (last == 0ULL || now <= last) {
+    return;
+  }
+  if ((now - last) >= static_cast<uint64_t>(CONFIG_XNU_DW_EMMC_PM_IDLE_MS) * 1000ULL) {
+    write32(base, MSDC_CFG, read32(base, MSDC_CFG) & ~MSDC_CFG_CKPDN);
+    gEmmcClkGated = true;
+  }
+}
+
 static inline void pollPause(unsigned iteration)
 {
-  if (iteration < kSpinPolls) {
+  const unsigned spinLimit = __atomic_load_n(&gEmmcActiveSpinBudget, __ATOMIC_RELAXED);
+  if (iteration < spinLimit) {
     __asm__ volatile("yield" ::: "memory");
+  } else if (spinLimit == 0U && (iteration & 31U) == 0U) {
+    /* Background (UT/BG) I/O: yield CPU cleanly instead of burning cycles in tight spin */
+    IOSleep(1);
   } else if ((iteration & 63U) == 0U) {
     IODelay(iteration < 65536U ? 1 : 10);
   } else {
@@ -1066,7 +1133,7 @@ bool NativeEmmcBlock::start(IOService *provider)
 }
 
 IOReturn NativeEmmcBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
-                                           IOStorageAttributes *, IOStorageCompletion *completion)
+                                           IOStorageAttributes *attributes, IOStorageCompletion *completion)
 {
   if (!buffer || !completion || !completion->action || !count || block >= bytes / 512 ||
       count > bytes / 512 - block || buffer->getLength() < count * 512) {
@@ -1077,6 +1144,21 @@ IOReturn NativeEmmcBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
   }
   if (!online) {
     return kIOReturnNotReady;
+  }
+
+  /* Classify I/O priority from XNU IOStorageAttributes::tier (0=UI/IN, >=2=UT/BG)
+   * with fallback to current thread QoS tier when attributes are absent. */
+  bool isHighPrio = true;
+  if (attributes != nullptr && attributes->tier >= 2) {
+    isHighPrio = false;
+  } else if (attributes == nullptr && merlinx_dvfs_current_qos_tier != nullptr) {
+    isHighPrio = (merlinx_dvfs_current_qos_tier() >= 2);
+  }
+  if (isHighPrio) {
+    __atomic_fetch_add(&gEmmcHighPrioInFlight, 1U, __ATOMIC_ACQ_REL);
+  } else if (__atomic_load_n(&gEmmcHighPrioInFlight, __ATOMIC_ACQUIRE) > 0U) {
+    /* Let foreground UI/app-launch reads cut ahead of background I/O (mq-deadline style) */
+    IOSleep(1);
   }
 
   IOReturn result = kIOReturnSuccess;
@@ -1093,6 +1175,10 @@ IOReturn NativeEmmcBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
     bool ok = false;
     const uint64_t t0 = emmcNowUs();
     IOLockLock(gControllerLock);
+    emmcEnsureClockOn(gControllerBase);
+    __atomic_store_n(&gEmmcActiveSpinBudget,
+                     isHighPrio ? static_cast<uint32_t>(CONFIG_XNU_DW_EMMC_PM_UI_SPIN_POLLS) : 0U,
+                     __ATOMIC_RELAXED);
     bool attemptDma = useDma;
     for (unsigned attempt = 0; attempt < 4; ++attempt) {
       failure = 0;
@@ -1122,6 +1208,7 @@ IOReturn NativeEmmcBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
       const void *srcBuf = attemptDma ? static_cast<const void *>(gDmaVirt) : static_cast<const void *>(bounce);
       copyOk = (buffer->writeBytes(done * kBlockSize, srcBuf, chunkBytes) == chunkBytes);
     }
+    __atomic_store_n(&gEmmcLastIoUs, emmcNowUs(), __ATOMIC_RELAXED);
     IOLockUnlock(gControllerLock);
     __atomic_fetch_add(&native_emmc_read_us_total, emmcNowUs() - t0, __ATOMIC_RELAXED);
     if (!ok || !copyOk) {
@@ -1133,6 +1220,9 @@ IOReturn NativeEmmcBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
     __atomic_fetch_add(&native_emmc_blocks_read_total, n, __ATOMIC_RELAXED);
   }
   IOLockUnlock(windowLock);
+  if (isHighPrio) {
+    __atomic_fetch_sub(&gEmmcHighPrioInFlight, 1U, __ATOMIC_RELEASE);
+  }
   if (result != kIOReturnSuccess) {
     __atomic_fetch_add(&native_emmc_block_failures, 1, __ATOMIC_RELAXED);
   }
@@ -1247,6 +1337,15 @@ static void publishThread(void *, wait_result_t)
     reportMedia(delay);
   }
   gPendingProvider->release();
+  /* Reuse publish thread as a low-overhead 50 ms idle clock-gating monitor */
+  while (emmcPmEnabled() && gControllerBase && gControllerLock) {
+    IOSleep(CONFIG_XNU_DW_EMMC_PM_IDLE_MS);
+    if (__atomic_load_n(&gEmmcHighPrioInFlight, __ATOMIC_RELAXED) == 0U && !gEmmcClkGated) {
+      IOLockLock(gControllerLock);
+      emmcGateClockIfIdle(gControllerBase);
+      IOLockUnlock(gControllerLock);
+    }
+  }
 }
 
 static bool buildPublicationPlan(const EmmcLayout *layout)
