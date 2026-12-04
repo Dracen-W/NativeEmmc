@@ -1149,7 +1149,7 @@ IOReturn NativeEmmcBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
   /* Classify I/O priority from XNU IOStorageAttributes::tier (0=UI/IN, >=2=UT/BG)
    * with fallback to current thread QoS tier when attributes are absent. */
   bool isHighPrio = true;
-  if (attributes != nullptr && attributes->tier >= 2) {
+  if (attributes != nullptr && attributes->priority >= kIOStoragePriorityLow) {
     isHighPrio = false;
   } else if (attributes == nullptr && merlinx_dvfs_current_qos_tier != nullptr) {
     isHighPrio = (merlinx_dvfs_current_qos_tier() >= 2);
