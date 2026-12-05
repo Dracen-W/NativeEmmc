@@ -228,12 +228,11 @@ static void emmcGateClockIfIdle(uintptr_t base)
 
 static inline void pollPause(unsigned iteration)
 {
+  /* Never call IOSleep() while holding gControllerLock: XNU timer coalescing
+   * stretches IOSleep(1) to several ms and stalls boot/app page-ins. */
   const unsigned spinLimit = __atomic_load_n(&gEmmcActiveSpinBudget, __ATOMIC_RELAXED);
   if (iteration < spinLimit) {
     __asm__ volatile("yield" ::: "memory");
-  } else if (spinLimit == 0U && (iteration & 31U) == 0U) {
-    /* Background (UT/BG) I/O: yield CPU cleanly instead of burning cycles in tight spin */
-    IOSleep(1);
   } else if ((iteration & 63U) == 0U) {
     IODelay(iteration < 65536U ? 1 : 10);
   } else {
@@ -1157,8 +1156,8 @@ IOReturn NativeEmmcBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
   if (isHighPrio) {
     __atomic_fetch_add(&gEmmcHighPrioInFlight, 1U, __ATOMIC_ACQ_REL);
   } else if (__atomic_load_n(&gEmmcHighPrioInFlight, __ATOMIC_ACQUIRE) > 0U) {
-    /* Let foreground UI/app-launch reads cut ahead of background I/O (mq-deadline style) */
-    IOSleep(1);
+    /* Brief sub-ms yield so foreground reads cut ahead without timer-coalesced stall */
+    IODelay(200);
   }
 
   IOReturn result = kIOReturnSuccess;
@@ -1176,8 +1175,8 @@ IOReturn NativeEmmcBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
     const uint64_t t0 = emmcNowUs();
     IOLockLock(gControllerLock);
     emmcEnsureClockOn(gControllerBase);
-    const uint32_t spinBudget = emmcPmEnabled()
-        ? (isHighPrio ? static_cast<uint32_t>(CONFIG_XNU_DW_EMMC_PM_UI_SPIN_POLLS) : 0U)
+    const uint32_t spinBudget = (emmcPmEnabled() && !isHighPrio)
+        ? static_cast<uint32_t>(CONFIG_XNU_DW_EMMC_PM_UI_SPIN_POLLS)
         : static_cast<uint32_t>(kSpinPolls);
     __atomic_store_n(&gEmmcActiveSpinBudget, spinBudget, __ATOMIC_RELAXED);
     bool attemptDma = useDma;
