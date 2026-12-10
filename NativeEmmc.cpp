@@ -28,6 +28,9 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 
 extern "C" __attribute__((weak)) void native_gop_text(unsigned int line, const char *text);
 extern "C" __attribute__((weak)) void native_musb_log_printf(const char *fmt, ...);
+extern "C" __attribute__((weak)) IOReturn armcpu_spi_attach(
+    uint32_t intid, bool edge, void (*handler)(void *), void *context,
+    uint32_t *readbackOut, uint64_t *routerOut);
 extern "C" volatile uint32_t native_emmc_probe_calls;
 extern "C" volatile uint32_t native_emmc_matched;
 extern "C" volatile uint32_t native_emmc_probe_requested;
@@ -76,10 +79,15 @@ constexpr uint32_t MSDC_CFG_CKMOD_MASK = 3U << MSDC_CFG_CKMOD_SHIFT;
 constexpr uint32_t MSDC_CFG_HS400_CK_MODE = 1U << 22;
 
 // MT6768 eMMC 5.0/5.1 & msdc0_top (0x11CD0000) HS200/HS400 tuning registers.
+constexpr uint32_t MSDC_PATCH_BIT2 = 0x0b8;
+constexpr uint32_t MSDC_PATCH_BIT2_CFGCRCSTS = 1U << 28;
+
 constexpr uint32_t EMMC50_CFG0 = 0x208;
 constexpr uint32_t EMMC50_CFG_PADCMD_LATCHCK = 1U << 0;
 constexpr uint32_t EMMC50_CFG_CFCSTS_SEL = 1U << 4;
 constexpr uint32_t EMMC50_CFG_CMD_RESP_SEL = 1U << 9;
+constexpr uint32_t EMMC50_CFG3 = 0x220;
+constexpr uint32_t EMMC50_CFG3_OUTS_WR_MASK = 0x1fU;
 
 constexpr uint32_t EMMC_TOP_CONTROL = 0x00;
 constexpr uint32_t EMMC_TOP_CMD = 0x04;
@@ -89,6 +97,14 @@ constexpr uint32_t TOP_DELAY_EN = 1U << 1;
 constexpr uint32_t TOP_PAD_DAT_RD_RXDLY_SHIFT = 7;
 constexpr uint32_t TOP_PAD_DAT_RD_RXDLY_MASK = 0x1fU << TOP_PAD_DAT_RD_RXDLY_SHIFT;
 constexpr uint32_t TOP_PAD_DAT_RD_RXDLY_SEL = 1U << 13;
+constexpr uint32_t TOP_SDC_RX_ENH_EN = 1U << 15;
+
+// MT6768 MSDC0 GIC SPI 100 (INTID 132, active-LOW -> intpol word 3 bit 4 @ 0x0C53A65C).
+constexpr uint64_t kIntpolPageBase = 0x0C53A000ULL;
+constexpr uint64_t kIntpolPageBytes = 0x1000ULL;
+constexpr uint32_t kIntpolMsdc0Offset = 0x65cU;
+constexpr uint32_t kIntpolMsdc0Mask = 1U << 4;
+constexpr uint32_t kMsdc0SpiIntid = 132U;
 
 constexpr uint32_t TOP_PAD_CMD_RXDLY_SHIFT = 5;
 constexpr uint32_t TOP_PAD_CMD_RXDLY_MASK = 0x1fU << TOP_PAD_CMD_RXDLY_SHIFT;
@@ -803,6 +819,8 @@ static EmmcSpeedResult upgradeEmmcSpeed(uintptr_t base, uintptr_t top)
   uint32_t origTopCmd = read32(top, EMMC_TOP_CMD);
   uint32_t origDsTune = read32(top, EMMC50_PAD_DS_TUNE);
   uint32_t origEmmc50Cfg0 = read32(base, EMMC50_CFG0);
+  uint32_t origEmmc50Cfg3 = read32(base, EMMC50_CFG3);
+  uint32_t origPb2 = read32(base, MSDC_PATCH_BIT2);
 
   // Optional boot-arg: emmc-mode=0(auto HS400->HS200->DDR52), 1(DDR52), 2(HS200), 3(HS400).
   uint32_t modePref = 0;
@@ -868,25 +886,34 @@ static EmmcSpeedResult upgradeEmmcSpeed(uintptr_t base, uintptr_t top)
               write32(top, EMMC_TOP_CMD, origTopCmd);
               if (sendSwitch(base, 183, 6, nullptr) &&
                   sendSwitch(base, 185, 3, nullptr)) {
+                // MT6768 HS400 requires CFGCRCSTS=0 in PATCH_BIT2 and OUTS_WR=2 in EMMC50_CFG3.
+                write32(base, MSDC_PATCH_BIT2, origPb2 & ~MSDC_PATCH_BIT2_CFGCRCSTS);
+                write32(base, EMMC50_CFG3, (origEmmc50Cfg3 & ~EMMC50_CFG3_OUTS_WR_MASK) | 2U);
                 write32(base, EMMC50_CFG0, origEmmc50Cfg0 |
                         EMMC50_CFG_PADCMD_LATCHCK | EMMC50_CFG_CMD_RESP_SEL | EMMC50_CFG_CFCSTS_SEL);
-                write32(top, EMMC_TOP_CONTROL, origTopCtrl);
+                write32(top, EMMC_TOP_CONTROL, origTopCtrl | TOP_SDC_RX_ENH_EN);
                 write32(top, EMMC_TOP_CMD, tunedTopCmd);
                 write32(top, EMMC50_PAD_DS_TUNE, kMerlinxHs400DsDelay);
                 if (setClockConfig(base, 3U, 0U, true)) {
                   resetController(base);
+                  setDataTimeout(base, 0x08U);
                   if (verify4kRead(base, refBuf)) {
                     res.dsTune = kMerlinxHs400DsDelay;
                     hs400Ok = true;
                   } else {
-                    // Fallback: sweep PAD_DS_DLY1 (0..31) around board DLY3=0x14
+                    // Fast DS_DLY1 sweep using single-block CMD8 (512B) with early bailout (<100ms).
                     uint32_t dsMask = 0U;
+                    static uint8_t dsProbeBuf[512];
                     for (uint32_t d1 = 0; d1 < 32U; ++d1) {
                       uint32_t dsVal = PAD_DS_DLY_SEL | (d1 << PAD_DS_DLY1_SHIFT) | (kMerlinxHs400DsDelay & PAD_DS_DLY3_MASK);
                       write32(top, EMMC50_PAD_DS_TUNE, dsVal);
                       resetController(base);
-                      if (verify4kRead(base, refBuf)) {
+                      if (readSingleBlockCmd(base, 8U, 0U, 512U, dsProbeBuf) &&
+                          dsProbeBuf[196] == res.extCsdType) {
                         dsMask |= (1U << d1);
+                      }
+                      if (d1 == 15U && dsMask == 0U) {
+                        break;
                       }
                     }
                     uint32_t bestD1 = 0, bestD1W = 0;
@@ -900,6 +927,7 @@ static EmmcSpeedResult upgradeEmmcSpeed(uintptr_t base, uintptr_t top)
                       }
                     }
                   }
+                  setDataTimeout(base, 0x50U);
                 }
               }
             }
@@ -909,6 +937,8 @@ static EmmcSpeedResult upgradeEmmcSpeed(uintptr_t base, uintptr_t top)
               return res;
             }
             // HS400 failed -> restore verified HS200 cleanly
+            write32(base, MSDC_PATCH_BIT2, origPb2);
+            write32(base, EMMC50_CFG3, origEmmc50Cfg3);
             write32(base, EMMC50_CFG0, origEmmc50Cfg0);
             write32(top, EMMC50_PAD_DS_TUNE, origDsTune);
             (void)setClockConfig(base, 0U, origCkdiv ? origCkdiv : 2U, false);
@@ -933,6 +963,8 @@ static EmmcSpeedResult upgradeEmmcSpeed(uintptr_t base, uintptr_t top)
       }
     }
     // HS200 failed -> cleanly drop back to 8-bit HS@50MHz before trying DDR52
+    write32(base, MSDC_PATCH_BIT2, origPb2);
+    write32(base, EMMC50_CFG3, origEmmc50Cfg3);
     write32(base, EMMC50_CFG0, origEmmc50Cfg0);
     write32(top, EMMC50_PAD_DS_TUNE, origDsTune);
     write32(top, EMMC_TOP_CONTROL, origTopCtrl);
@@ -966,6 +998,36 @@ static EmmcSpeedResult upgradeEmmcSpeed(uintptr_t base, uintptr_t top)
   setControllerBusWidth(base, 2U);
   resetController(base);
   return res;
+}
+
+// MSDC0 GIC SPI 100 (INTID 132) interrupt-driven DMA completion state.
+static IOLock *gIrqLock = nullptr;
+static uint32_t gIrqEvent = 0;
+static volatile uint32_t gIrqReady = 0;
+static volatile uint32_t gIrqCount = 0;
+static volatile uint32_t gIrqSeq = 0;
+static volatile uint32_t gIrqWakeups = 0;
+static uintptr_t gIrqBase = 0;
+
+static void msdcIrqHandler(void * /*context*/)
+{
+  uintptr_t base = gIrqBase;
+  if (!base) {
+    return;
+  }
+  uint32_t st = read32(base, MSDC_INT);
+  if (st == 0U) {
+    return;
+  }
+  // Mask MSDC_INTEN immediately so the level-triggered line de-asserts cleanly
+  // while preserving MSDC_INT status bits for readBlocksDma().
+  write32(base, MSDC_INTEN, 0U);
+  __asm__ volatile("dsb sy" ::: "memory");
+  __atomic_add_fetch(&gIrqCount, 1U, __ATOMIC_RELAXED);
+  __atomic_add_fetch(&gIrqSeq, 1U, __ATOMIC_RELEASE);
+  if (gIrqLock) {
+    IOLockWakeup(gIrqLock, &gIrqEvent, /*oneThread=*/false);
+  }
 }
 
 // Read blocks via MT6768 MSDC0 Basic DMA into a <4 GiB physically contiguous buffer.
@@ -1041,9 +1103,13 @@ static bool readBlocksDma(uintptr_t base, uint64_t lba, uint32_t blocks,
           MSDC_DMA_CTRL_BRUSTSZ_64B | MSDC_DMA_CTRL_LASTBUF | MSDC_DMA_CTRL_START);
 
   bool completed = false;
+  const bool useIrq = (__atomic_load_n(&gIrqReady, __ATOMIC_ACQUIRE) != 0U) &&
+                      (gIrqLock != nullptr) && (blocks >= 8U);
+  const uint32_t kFastSpins = 40U;
   for (unsigned i = 0; i < kMaxPolls; ++i) {
     status = read32(base, MSDC_INT);
     if (status & MSDC_INT_ERROR) {
+      write32(base, MSDC_INTEN, 0U);
       clearStatus(base, status & (MSDC_INT_XFER_COMPL | MSDC_INT_ERROR));
       write32(base, MSDC_DMA_CTRL, MSDC_DMA_CTRL_STOP);
       for (unsigned s = 0; s < 100000U && (read32(base, MSDC_DMA_CFG) & MSDC_DMA_CFG_STS); ++s) {
@@ -1057,12 +1123,41 @@ static bool readBlocksDma(uintptr_t base, uint64_t lba, uint32_t blocks,
     }
     if ((status & MSDC_INT_XFER_COMPL) &&
         (read32(base, MSDC_DMA_CFG) & MSDC_DMA_CFG_STS) == 0) {
+      write32(base, MSDC_INTEN, 0U);
       clearStatus(base, MSDC_INT_XFER_COMPL);
       completed = true;
       break;
     }
+    if (useIrq && i >= kFastSpins && (status & MSDC_INT_XFER_COMPL) == 0U) {
+      IOLockLock(gIrqLock);
+      uint32_t seqBefore = __atomic_load_n(&gIrqSeq, __ATOMIC_ACQUIRE);
+      write32(base, MSDC_INTEN, MSDC_INT_XFER_COMPL | MSDC_INT_ERROR);
+      __asm__ volatile("dsb sy" ::: "memory");
+      if ((read32(base, MSDC_INT) & (MSDC_INT_XFER_COMPL | MSDC_INT_ERROR)) == 0U) {
+        uint64_t deltaAbs = 0;
+        nanoseconds_to_absolutetime(UINT64_C(2000000), &deltaAbs);
+        int waitRes = IOLockSleepDeadline(gIrqLock, &gIrqEvent,
+                                          mach_absolute_time() + deltaAbs, THREAD_UNINT);
+        if (waitRes == THREAD_AWAKENED ||
+            __atomic_load_n(&gIrqSeq, __ATOMIC_ACQUIRE) != seqBefore) {
+          uint32_t w = __atomic_add_fetch(&gIrqWakeups, 1U, __ATOMIC_RELAXED);
+          if (w == 1U || (w % 2000U) == 0U) {
+            if (native_musb_log_printf) {
+              native_musb_log_printf("[EMMC-IRQ] wakeup active intid=%u count=%u wakeups=%u
+",
+                                     kMsdc0SpiIntid,
+                                     __atomic_load_n(&gIrqCount, __ATOMIC_RELAXED), w);
+            }
+          }
+        }
+      }
+      write32(base, MSDC_INTEN, 0U);
+      IOLockUnlock(gIrqLock);
+      continue;
+    }
     pollPause(i);
   }
+  write32(base, MSDC_INTEN, 0U);
   if (!completed) {
     write32(base, MSDC_DMA_CTRL, MSDC_DMA_CTRL_STOP);
     for (unsigned s = 0; s < 100000U && (read32(base, MSDC_DMA_CFG) & MSDC_DMA_CFG_STS); ++s) {
@@ -1585,6 +1680,7 @@ class NativeEmmc : public IOService {
   OSDeclareDefaultStructors(NativeEmmc)
   OSSharedPtr<IOMemoryMap> fBaseMap;
   OSSharedPtr<IOMemoryMap> fTopMap;
+  OSSharedPtr<IOMemoryMap> fIntpolMap;
   uintptr_t fBase = 0;
   uintptr_t fTop = 0;
   bool startRoot(IOService *provider);
@@ -1834,6 +1930,40 @@ bool NativeEmmc::startRoot(IOService *provider)
     panic("NATIVE_EMMC controller lock allocation failed");
   }
   gControllerBase = fBase;
+
+  // Attach MT6768 MSDC0 GIC SPI 100 (INTID 132, active-LOW -> invert intpol bit 4).
+  uint32_t emmcIrqArg = 1U;
+  (void)PE_parse_boot_argn("emmc-irq", &emmcIrqArg, sizeof(emmcIrqArg));
+  if (emmcIrqArg != 0U && armcpu_spi_attach && gUseDma) {
+    gIrqLock = IOLockAlloc();
+    uintptr_t intpolPage = mapPhys(kIntpolPageBase, kIntpolPageBytes, fIntpolMap);
+    if (gIrqLock && intpolPage) {
+      write32(fBase, MSDC_INTEN, 0U);
+      clearStatus(fBase, 0xffffffffU);
+      uint32_t before = read32(intpolPage, kIntpolMsdc0Offset);
+      uint32_t after = before | kIntpolMsdc0Mask;
+      write32(intpolPage, kIntpolMsdc0Offset, after);
+      __asm__ volatile("dsb sy" ::: "memory");
+      gIrqBase = fBase;
+      uint32_t rb = 0;
+      uint64_t router = 0;
+      IOReturn irc = armcpu_spi_attach(kMsdc0SpiIntid, /*edge=*/false,
+                                       &msdcIrqHandler, nullptr, &rb, &router);
+      if (irc == kIOReturnSuccess) {
+        __atomic_store_n(&gIrqReady, 1U, __ATOMIC_RELEASE);
+        if (native_musb_log_printf) {
+          native_musb_log_printf(
+              "[EMMC-IRQ] attached intid=%u intpol=%08x->%08x gic_rb=%04x router=%llx
+",
+              kMsdc0SpiIntid, before, after, rb, static_cast<unsigned long long>(router));
+        }
+      } else if (native_musb_log_printf) {
+        native_musb_log_printf("[EMMC-IRQ] attach intid=%u failed 0x%x -> polling
+",
+                               kMsdc0SpiIntid, static_cast<unsigned>(irc));
+      }
+    }
+  }
   gWindowCount = layout->windows;
   gPendingProvider = this;
   for (unsigned index = 0; index < layout->windows; ++index) {
