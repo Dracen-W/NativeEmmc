@@ -69,8 +69,41 @@ constexpr uint32_t MSDC_DMA_CFG = 0x09c;
 constexpr uint32_t MSDC_DMA_LEN = 0x0a8;
 
 constexpr uint32_t MSDC_CFG_CKSTB = 1U << 7;
+constexpr uint32_t MSDC_CFG_CKDIV_SHIFT = 8;
+constexpr uint32_t MSDC_CFG_CKDIV_MASK = 0xfffU << MSDC_CFG_CKDIV_SHIFT;
 constexpr uint32_t MSDC_CFG_CKMOD_SHIFT = 20;
 constexpr uint32_t MSDC_CFG_CKMOD_MASK = 3U << MSDC_CFG_CKMOD_SHIFT;
+constexpr uint32_t MSDC_CFG_HS400_CK_MODE = 1U << 22;
+
+// MT6768 eMMC 5.0/5.1 & msdc0_top (0x11CD0000) HS200/HS400 tuning registers.
+constexpr uint32_t EMMC50_CFG0 = 0x208;
+constexpr uint32_t EMMC50_CFG_PADCMD_LATCHCK = 1U << 0;
+constexpr uint32_t EMMC50_CFG_CFCSTS_SEL = 1U << 4;
+constexpr uint32_t EMMC50_CFG_CMD_RESP_SEL = 1U << 9;
+
+constexpr uint32_t EMMC_TOP_CONTROL = 0x00;
+constexpr uint32_t EMMC_TOP_CMD = 0x04;
+constexpr uint32_t EMMC50_PAD_DS_TUNE = 0x0c;
+
+constexpr uint32_t TOP_DELAY_EN = 1U << 1;
+constexpr uint32_t TOP_PAD_DAT_RD_RXDLY_SHIFT = 7;
+constexpr uint32_t TOP_PAD_DAT_RD_RXDLY_MASK = 0x1fU << TOP_PAD_DAT_RD_RXDLY_SHIFT;
+constexpr uint32_t TOP_PAD_DAT_RD_RXDLY_SEL = 1U << 13;
+
+constexpr uint32_t TOP_PAD_CMD_RXDLY_SHIFT = 5;
+constexpr uint32_t TOP_PAD_CMD_RXDLY_MASK = 0x1fU << TOP_PAD_CMD_RXDLY_SHIFT;
+constexpr uint32_t TOP_PAD_CMD_RD_RXDLY_SEL = 1U << 11;
+
+constexpr uint32_t PAD_DS_DLY_SEL = 1U << 16;
+constexpr uint32_t PAD_DS_DLY2_SEL = 1U << 15;
+constexpr uint32_t PAD_DS_DLY1_SHIFT = 10;
+constexpr uint32_t PAD_DS_DLY1_MASK = 0x1fU << PAD_DS_DLY1_SHIFT;
+constexpr uint32_t PAD_DS_DLY3_MASK = 0x1fU;
+// Board-calibrated hs400-ds-delay from merlinx.dts (PAD_DS_DLY_SEL=1, DLY1=10, DLY3=20).
+constexpr uint32_t kMerlinxHs400DsDelay = 0x12814U;
+
+constexpr uint32_t SDC_CFG_DTOC_SHIFT = 24;
+constexpr uint32_t SDC_CFG_DTOC_MASK = 0xffU << SDC_CFG_DTOC_SHIFT;
 
 constexpr uint32_t MSDC_DMA_CTRL_START = 1U << 0;
 constexpr uint32_t MSDC_DMA_CTRL_STOP = 1U << 1;
@@ -595,40 +628,345 @@ static bool waitClockStable(uintptr_t base)
   return false;
 }
 
-static bool setClockMode(uintptr_t base, uint32_t ckmod)
+static bool setClockConfig(uintptr_t base, uint32_t ckmod, uint32_t ckdiv, bool hs400CkMode)
 {
   uint32_t cfg = read32(base, MSDC_CFG);
-  cfg = (cfg & ~MSDC_CFG_CKMOD_MASK) | ((ckmod & 3U) << MSDC_CFG_CKMOD_SHIFT);
+  cfg &= ~MSDC_CFG_CKPDN;
+  write32(base, MSDC_CFG, cfg);
+  cfg &= ~(MSDC_CFG_CKMOD_MASK | MSDC_CFG_CKDIV_MASK | MSDC_CFG_HS400_CK_MODE);
+  cfg |= ((ckmod & 3U) << MSDC_CFG_CKMOD_SHIFT) | ((ckdiv & 0xfffU) << MSDC_CFG_CKDIV_SHIFT);
+  if (hs400CkMode) {
+    cfg |= MSDC_CFG_HS400_CK_MODE;
+  }
+  cfg |= MSDC_CFG_CKPDN;
   write32(base, MSDC_CFG, cfg);
   return waitClockStable(base);
 }
 
-// Upgrade from 8-bit SDR50 (50 MB/s) to 8-bit DDR52 (100 MB/s) with bit-exact
-// verification and automatic fallback to 8-bit SDR50.
-static bool upgradeToDdr52(uintptr_t base, uint32_t *respOut)
+static void setDataTimeout(uintptr_t base, uint32_t dtoc)
 {
-  uint8_t refBuf[4096] = {};
-  uint8_t testBuf[4096] = {};
-  uint32_t fail = 0;
-  if (!readBlocks(base, kUserdataLba, 8, refBuf, &fail)) {
+  uint32_t sc = read32(base, SDC_CFG);
+  sc = (sc & ~SDC_CFG_DTOC_MASK) | ((dtoc & 0xffU) << SDC_CFG_DTOC_SHIFT);
+  write32(base, SDC_CFG, sc);
+}
+
+// Single-block PIO read helper for CMD8 (SEND_EXT_CSD, 512B) and CMD21 (HS200 tuning, 128B).
+static bool readSingleBlockCmd(uintptr_t base, uint32_t cmdIndex, uint32_t arg,
+                               uint32_t blkSize, uint8_t *out)
+{
+  uint32_t status = 0;
+  write32(base, MSDC_INTEN, 0);
+  clearStatus(base, 0xffffffffU);
+  write32(base, MSDC_FIFOCS, MSDC_FIFOCS_CLR);
+  for (unsigned i = 0; i < 100000U && (read32(base, MSDC_FIFOCS) & MSDC_FIFOCS_CLR); ++i) {
+  }
+  uint32_t pioCfg = read32(base, MSDC_CFG);
+  if ((pioCfg & (MSDC_CFG_MODE | MSDC_CFG_PIO)) != (MSDC_CFG_MODE | MSDC_CFG_PIO)) {
+    write32(base, MSDC_CFG, pioCfg | MSDC_CFG_MODE | MSDC_CFG_PIO);
+  }
+  if (!waitNotBusy(base, nullptr)) {
     return false;
   }
-  if (sendSwitch(base, 183, 6, respOut)) {
-    if (setClockMode(base, 2U)) {
-      fail = 0;
-      if (readBlocks(base, kUserdataLba, 8, testBuf, &fail) &&
-          memcmp(refBuf, testBuf, sizeof(refBuf)) == 0) {
-        return true;
+  write32(base, SDC_BLK_NUM, 1);
+  write32(base, SDC_ARG, arg);
+  write32(base, SDC_CMD,
+          cmdIndex | (1U << SDC_CMD_RSP_TYPE_SHIFT) | SDC_CMD_SINGLE_BLK |
+          (blkSize << SDC_CMD_BLK_SIZE_SHIFT));
+  if (!waitCommand(base, &status)) {
+    return false;
+  }
+  if (status & MSDC_INT_ERROR) {
+    clearStatus(base, status & (MSDC_INT_CMDRDY | MSDC_INT_ERROR));
+    return false;
+  }
+  clearStatus(base, MSDC_INT_CMDRDY);
+  if ((read32(base, SDC_RESP0) & kR1ErrorMask) != 0) {
+    return false;
+  }
+
+  uint32_t got = 0;
+  unsigned idle = 0;
+  while (got < blkSize) {
+    uint32_t avail = read32(base, MSDC_FIFOCS) & MSDC_FIFOCS_RX_MASK;
+    if (avail >= 4) {
+      while (avail >= 4 && got + 4 <= blkSize) {
+        uint32_t word = read32(base, MSDC_RXDATA);
+        __builtin_memcpy(out + got, &word, 4);
+        got += 4;
+        avail -= 4;
+      }
+      idle = 0;
+      continue;
+    }
+    status = read32(base, MSDC_INT);
+    if (status & MSDC_INT_ERROR) {
+      clearStatus(base, status & (MSDC_INT_XFER_COMPL | MSDC_INT_ERROR));
+      return false;
+    }
+    if (++idle > 200000U) {
+      return false;
+    }
+  }
+  for (unsigned i = 0; i < 100000U; ++i) {
+    status = read32(base, MSDC_INT);
+    if (status & MSDC_INT_ERROR) {
+      clearStatus(base, status & (MSDC_INT_XFER_COMPL | MSDC_INT_ERROR));
+      return false;
+    }
+    if (status & MSDC_INT_XFER_COMPL) {
+      clearStatus(base, MSDC_INT_XFER_COMPL);
+      return true;
+    }
+  }
+  return false;
+}
+
+// Standard JEDEC eMMC 5.1 (JESD84-B51) 8-bit HS200 CMD21 tuning block (128 bytes).
+static const uint8_t kTuningBlock8Bit[128] = {
+  0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0x00, 0x00,
+  0xff, 0xff, 0xcc, 0xcc, 0xcc, 0x33, 0xcc, 0xcc,
+  0xcc, 0x33, 0x33, 0xcc, 0xcc, 0xcc, 0xff, 0xff,
+  0xff, 0xee, 0xff, 0xff, 0xff, 0xee, 0xee, 0xff,
+  0xff, 0xff, 0xdd, 0xff, 0xff, 0xff, 0xdd, 0xdd,
+  0xff, 0xff, 0xff, 0xbb, 0xff, 0xff, 0xff, 0xbb,
+  0xbb, 0xff, 0xff, 0xff, 0x77, 0xff, 0xff, 0xff,
+  0x77, 0x77, 0xff, 0x77, 0xbb, 0xdd, 0xee, 0xff,
+  0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0x00,
+  0x00, 0xff, 0xff, 0xcc, 0xcc, 0xcc, 0x33, 0xcc,
+  0xcc, 0xcc, 0x33, 0x33, 0xcc, 0xcc, 0xcc, 0xff,
+  0xff, 0xff, 0xee, 0xff, 0xff, 0xff, 0xee, 0xee,
+  0xff, 0xff, 0xff, 0xdd, 0xff, 0xff, 0xff, 0xdd,
+  0xdd, 0xff, 0xff, 0xff, 0xbb, 0xff, 0xff, 0xff,
+  0xbb, 0xbb, 0xff, 0xff, 0xff, 0x77, 0xff, 0xff,
+  0xff, 0x77, 0x77, 0xff, 0x77, 0xbb, 0xdd, 0xee,
+};
+
+static bool findBestDelayWindow(uint32_t passMask, uint32_t *outDelay, uint32_t *outWidth)
+{
+  uint32_t bestStart = 0, bestLen = 0;
+  uint32_t curStart = 0, curLen = 0;
+  for (uint32_t d = 0; d < 32U; ++d) {
+    if ((passMask & (1U << d)) != 0U) {
+      if (curLen == 0U) {
+        curStart = d;
+      }
+      curLen++;
+      if (curLen > bestLen) {
+        bestLen = curLen;
+        bestStart = curStart;
+      }
+    } else {
+      curLen = 0U;
+    }
+  }
+  if (bestLen < 3U) {
+    return false;
+  }
+  *outDelay = bestStart + (bestLen / 2U);
+  if (outWidth) {
+    *outWidth = bestLen;
+  }
+  return true;
+}
+
+struct EmmcSpeedResult {
+  const char *modeName;
+  uint32_t extCsdType;
+  uint32_t tuneDelay;
+  uint32_t tuneWidth;
+  uint32_t dsTune;
+  bool ddr;
+};
+
+static bool verify4kRead(uintptr_t base, const uint8_t *refBuf)
+{
+  uint8_t testBuf[4096] = {};
+  uint32_t fail = 0;
+  return readBlocks(base, kUserdataLba, 8, testBuf, &fail) &&
+         memcmp(refBuf, testBuf, sizeof(testBuf)) == 0;
+}
+
+// Progressive bit-verified eMMC speed upgrade:
+//   HS400 (200 MHz 8-bit DDR, 400 MB/s) -> HS200 (200 MHz 8-bit SDR, 200 MB/s)
+//   -> DDR52 (50 MHz 8-bit DDR, 100 MB/s) -> DDR52 (25 MHz) -> SDR50 fallback.
+static EmmcSpeedResult upgradeEmmcSpeed(uintptr_t base, uintptr_t top)
+{
+  EmmcSpeedResult res = { "SDR50", 0, 0, 0, 0, false };
+  uint8_t refBuf[4096] = {};
+  uint32_t fail = 0;
+  if (!readBlocks(base, kUserdataLba, 8, refBuf, &fail)) {
+    return res;
+  }
+
+  uint32_t origCfg = read32(base, MSDC_CFG);
+  uint32_t origCkdiv = (origCfg & MSDC_CFG_CKDIV_MASK) >> MSDC_CFG_CKDIV_SHIFT;
+  uint32_t origTopCtrl = read32(top, EMMC_TOP_CONTROL);
+  uint32_t origTopCmd = read32(top, EMMC_TOP_CMD);
+  uint32_t origDsTune = read32(top, EMMC50_PAD_DS_TUNE);
+  uint32_t origEmmc50Cfg0 = read32(base, EMMC50_CFG0);
+
+  // Optional boot-arg: emmc-mode=0(auto HS400->HS200->DDR52), 1(DDR52), 2(HS200), 3(HS400).
+  uint32_t modePref = 0;
+  (void)PE_parse_boot_argn("emmc-mode", &modePref, sizeof(modePref));
+
+  uint8_t extCsd[512] = {};
+  if (readSingleBlockCmd(base, 8U, 0U, 512U, extCsd)) {
+    res.extCsdType = extCsd[196];
+  } else {
+    resetController(base);
+  }
+
+  bool tryHs200 = (modePref != 1U) && ((res.extCsdType & 0x10U) != 0U);
+  bool tryHs400 = (modePref == 0U || modePref == 3U) && ((res.extCsdType & 0x40U) != 0U);
+
+  // Stage A: HS200 (8-bit SDR @ 200 MHz, ckmod=0, ckdiv=0 => F_src/2 = 200 MHz)
+  if (tryHs200) {
+    setDataTimeout(base, 0x50U);
+    if (sendSwitch(base, 185, 2, nullptr) && setClockConfig(base, 0U, 0U, false)) {
+      uint32_t passMask = 0U;
+      uint8_t tuneBuf[128] = {};
+      for (uint32_t d = 0; d < 32U; ++d) {
+        uint32_t tc = (origTopCtrl & ~TOP_PAD_DAT_RD_RXDLY_MASK) |
+                      TOP_DELAY_EN | TOP_PAD_DAT_RD_RXDLY_SEL |
+                      (d << TOP_PAD_DAT_RD_RXDLY_SHIFT);
+        uint32_t tcmd = (origTopCmd & ~TOP_PAD_CMD_RXDLY_MASK) |
+                        TOP_PAD_CMD_RD_RXDLY_SEL |
+                        (d << TOP_PAD_CMD_RXDLY_SHIFT);
+        write32(top, EMMC_TOP_CONTROL, tc);
+        write32(top, EMMC_TOP_CMD, tcmd);
+        if (readSingleBlockCmd(base, 21U, 0U, 128U, tuneBuf) &&
+            memcmp(tuneBuf, kTuningBlock8Bit, 128U) == 0) {
+          passMask |= (1U << d);
+        } else {
+          resetController(base);
+        }
+      }
+
+      uint32_t bestDelay = 0, bestWidth = 0;
+      if (findBestDelayWindow(passMask, &bestDelay, &bestWidth)) {
+        uint32_t tunedTopCtrl = (origTopCtrl & ~TOP_PAD_DAT_RD_RXDLY_MASK) |
+                                TOP_DELAY_EN | TOP_PAD_DAT_RD_RXDLY_SEL |
+                                (bestDelay << TOP_PAD_DAT_RD_RXDLY_SHIFT);
+        uint32_t tunedTopCmd = (origTopCmd & ~TOP_PAD_CMD_RXDLY_MASK) |
+                               TOP_PAD_CMD_RD_RXDLY_SEL |
+                               (bestDelay << TOP_PAD_CMD_RXDLY_SHIFT);
+        write32(top, EMMC_TOP_CONTROL, tunedTopCtrl);
+        write32(top, EMMC_TOP_CMD, tunedTopCmd);
+        resetController(base);
+
+        if (verify4kRead(base, refBuf)) {
+          res.modeName = "HS200";
+          res.tuneDelay = bestDelay;
+          res.tuneWidth = bestWidth;
+          res.ddr = false;
+
+          // Stage B: HS400 (JEDEC §6.6.2.3: HS200 -> HS@50MHz -> 8-bit DDR -> HS400@200MHz DDR)
+          if (tryHs400) {
+            bool hs400Ok = false;
+            if (sendSwitch(base, 185, 1, nullptr) &&
+                setClockConfig(base, 0U, origCkdiv ? origCkdiv : 2U, false)) {
+              write32(top, EMMC_TOP_CONTROL, origTopCtrl);
+              write32(top, EMMC_TOP_CMD, origTopCmd);
+              if (sendSwitch(base, 183, 6, nullptr) &&
+                  sendSwitch(base, 185, 3, nullptr)) {
+                write32(base, EMMC50_CFG0, origEmmc50Cfg0 |
+                        EMMC50_CFG_PADCMD_LATCHCK | EMMC50_CFG_CMD_RESP_SEL | EMMC50_CFG_CFCSTS_SEL);
+                write32(top, EMMC_TOP_CONTROL, origTopCtrl);
+                write32(top, EMMC_TOP_CMD, tunedTopCmd);
+                write32(top, EMMC50_PAD_DS_TUNE, kMerlinxHs400DsDelay);
+                if (setClockConfig(base, 3U, 0U, true)) {
+                  resetController(base);
+                  if (verify4kRead(base, refBuf)) {
+                    res.dsTune = kMerlinxHs400DsDelay;
+                    hs400Ok = true;
+                  } else {
+                    // Fallback: sweep PAD_DS_DLY1 (0..31) around board DLY3=0x14
+                    uint32_t dsMask = 0U;
+                    for (uint32_t d1 = 0; d1 < 32U; ++d1) {
+                      uint32_t dsVal = PAD_DS_DLY_SEL | (d1 << PAD_DS_DLY1_SHIFT) | (kMerlinxHs400DsDelay & PAD_DS_DLY3_MASK);
+                      write32(top, EMMC50_PAD_DS_TUNE, dsVal);
+                      resetController(base);
+                      if (verify4kRead(base, refBuf)) {
+                        dsMask |= (1U << d1);
+                      }
+                    }
+                    uint32_t bestD1 = 0, bestD1W = 0;
+                    if (findBestDelayWindow(dsMask, &bestD1, &bestD1W)) {
+                      uint32_t dsVal = PAD_DS_DLY_SEL | (bestD1 << PAD_DS_DLY1_SHIFT) | (kMerlinxHs400DsDelay & PAD_DS_DLY3_MASK);
+                      write32(top, EMMC50_PAD_DS_TUNE, dsVal);
+                      resetController(base);
+                      if (verify4kRead(base, refBuf)) {
+                        res.dsTune = dsVal;
+                        hs400Ok = true;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            if (hs400Ok) {
+              res.modeName = "HS400";
+              res.ddr = true;
+              return res;
+            }
+            // HS400 failed -> restore verified HS200 cleanly
+            write32(base, EMMC50_CFG0, origEmmc50Cfg0);
+            write32(top, EMMC50_PAD_DS_TUNE, origDsTune);
+            (void)setClockConfig(base, 0U, origCkdiv ? origCkdiv : 2U, false);
+            write32(top, EMMC_TOP_CONTROL, origTopCtrl);
+            write32(top, EMMC_TOP_CMD, origTopCmd);
+            resetController(base);
+            (void)sendSwitch(base, 185, 1, nullptr);
+            (void)sendSwitch(base, 183, 2, nullptr);
+            setControllerBusWidth(base, 2U);
+            if (sendSwitch(base, 185, 2, nullptr) && setClockConfig(base, 0U, 0U, false)) {
+              write32(top, EMMC_TOP_CONTROL, tunedTopCtrl);
+              write32(top, EMMC_TOP_CMD, tunedTopCmd);
+              resetController(base);
+              if (verify4kRead(base, refBuf)) {
+                return res;
+              }
+            }
+          } else {
+            return res;
+          }
+        }
+      }
+    }
+    // HS200 failed -> cleanly drop back to 8-bit HS@50MHz before trying DDR52
+    write32(base, EMMC50_CFG0, origEmmc50Cfg0);
+    write32(top, EMMC50_PAD_DS_TUNE, origDsTune);
+    write32(top, EMMC_TOP_CONTROL, origTopCtrl);
+    write32(top, EMMC_TOP_CMD, origTopCmd);
+    (void)setClockConfig(base, 0U, origCkdiv ? origCkdiv : 2U, false);
+    resetController(base);
+    (void)sendSwitch(base, 185, 1, nullptr);
+    (void)sendSwitch(base, 183, 2, nullptr);
+    setControllerBusWidth(base, 2U);
+  }
+
+  // Stage C: DDR52 (try true 50 MHz DDR ckdiv=1 first, then fallback ckdiv=origCkdiv)
+  if (sendSwitch(base, 183, 6, nullptr)) {
+    const uint32_t ddrDivs[2] = { 1U, origCkdiv ? origCkdiv : 2U };
+    for (unsigned i = 0; i < 2U; ++i) {
+      if (setClockConfig(base, 2U, ddrDivs[i], false)) {
+        resetController(base);
+        if (verify4kRead(base, refBuf)) {
+          res.modeName = (ddrDivs[i] == 1U) ? "DDR52-50M" : "DDR52-25M";
+          res.ddr = true;
+          return res;
+        }
       }
     }
     resetController(base);
   }
-  // Fallback cleanly to 8-bit SDR50
-  (void)setClockMode(base, 0U);
+
+  // Final safe fallback: 8-bit SDR50
+  (void)setClockConfig(base, 0U, origCkdiv ? origCkdiv : 2U, false);
   (void)sendSwitch(base, 183, 2, nullptr);
   setControllerBusWidth(base, 2U);
   resetController(base);
-  return false;
+  return res;
 }
 
 // Read blocks via MT6768 MSDC0 Basic DMA into a <4 GiB physically contiguous buffer.
@@ -1380,9 +1718,12 @@ bool NativeEmmc::startRoot(IOService *provider)
     uint32_t bwBeforeBits = (read32(fBase, SDC_CFG) >> SDC_CFG_BUSWIDTH_SHIFT) & 3U;
     uint32_t bwBefore = (bwBeforeBits == 2U) ? 8U : ((bwBeforeBits == 1U) ? 4U : 1U);
     uint32_t swResp = 0;
-    uint32_t ddrResp = 0;
     uint32_t busWidth = upgradeBusWidth(fBase, &swResp);
-    bool ddrOk = (busWidth == 8U) ? upgradeToDdr52(fBase, &ddrResp) : false;
+    EmmcSpeedResult speed = { "SDR", 0, 0, 0, 0, false };
+    if (busWidth == 8U) {
+      speed = upgradeEmmcSpeed(fBase, fTop);
+    }
+    bool ddrOk = speed.ddr;
 
     uint32_t pioUs = 0, pioKBs = 0, pioFail = 0;
     uint8_t refHead[4096] = {};
@@ -1463,16 +1804,18 @@ bool NativeEmmc::startRoot(IOService *provider)
     Registers r = snapshot(fBase);
     uint32_t ckdiv = (r.cfg >> 8) & 0xfffU;
     uint32_t ckmod = (r.cfg >> 20) & 0x3U;
+    uint32_t hs400ck = (r.cfg & MSDC_CFG_HS400_CK_MODE) ? 1U : 0U;
     if (native_musb_log_printf) {
       native_musb_log_printf(
-          "[EMMC] cfg=%08x(ckmod=%u ckdiv=%u) sdccfg=%08x(bw=%u->%u ddr=%u) | pio=%u.%uMB/s(%uus f=%u) | dma=%u.%uMB/s(%uus ok=%u f=%u buf=%uK)\n",
-          r.cfg, ckmod, ckdiv, r.sdcCfg, bwBefore, busWidth, ddrOk ? 1U : 0U,
+          "[EMMC] mode=%s(ext=0x%02x dly=%u/%u ds=0x%x) cfg=%08x(ckmod=%u ckdiv=%u hs400=%u) sdccfg=%08x(bw=%u->%u ddr=%u) | pio=%u.%uMB/s(%uus f=%u) | dma=%u.%uMB/s(%uus ok=%u f=%u buf=%uK)\n",
+          speed.modeName, speed.extCsdType, speed.tuneDelay, speed.tuneWidth, speed.dsTune,
+          r.cfg, ckmod, ckdiv, hs400ck, r.sdcCfg, bwBefore, busWidth, ddrOk ? 1U : 0U,
           pioKBs / 1000U, (pioKBs % 1000U) / 100U, pioUs, pioFail,
           dmaKBs / 1000U, (dmaKBs % 1000U) / 100U, dmaUs, gUseDma ? 1U : 0U, dmaFail,
           (gDmaBlocks * kBlockSize) >> 10);
     }
-    IOLog("NativeEmmc: bw=%u->%u ddr=%u pio=%u.%uMB/s dma=%u.%uMB/s(ok=%u f=%u)\n",
-          bwBefore, busWidth, ddrOk ? 1U : 0U,
+    IOLog("NativeEmmc: mode=%s bw=%u->%u ddr=%u pio=%u.%uMB/s dma=%u.%uMB/s(ok=%u f=%u)\n",
+          speed.modeName, bwBefore, busWidth, ddrOk ? 1U : 0U,
           pioKBs / 1000U, (pioKBs % 1000U) / 100U,
           dmaKBs / 1000U, (dmaKBs % 1000U) / 100U, gUseDma ? 1U : 0U, dmaFail);
   }
