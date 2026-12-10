@@ -1143,8 +1143,7 @@ static bool readBlocksDma(uintptr_t base, uint64_t lba, uint32_t blocks,
           uint32_t w = __atomic_add_fetch(&gIrqWakeups, 1U, __ATOMIC_RELAXED);
           if (w == 1U || (w % 2000U) == 0U) {
             if (native_musb_log_printf) {
-              native_musb_log_printf("[EMMC-IRQ] wakeup active intid=%u count=%u wakeups=%u
-",
+              native_musb_log_printf("[EMMC-IRQ] wakeup active intid=%u count=%u wakeups=%u\n",
                                      kMsdc0SpiIntid,
                                      __atomic_load_n(&gIrqCount, __ATOMIC_RELAXED), w);
             }
@@ -1953,13 +1952,11 @@ bool NativeEmmc::startRoot(IOService *provider)
         __atomic_store_n(&gIrqReady, 1U, __ATOMIC_RELEASE);
         if (native_musb_log_printf) {
           native_musb_log_printf(
-              "[EMMC-IRQ] attached intid=%u intpol=%08x->%08x gic_rb=%04x router=%llx
-",
+              "[EMMC-IRQ] attached intid=%u intpol=%08x->%08x gic_rb=%04x router=%llx\n",
               kMsdc0SpiIntid, before, after, rb, static_cast<unsigned long long>(router));
         }
       } else if (native_musb_log_printf) {
-        native_musb_log_printf("[EMMC-IRQ] attach intid=%u failed 0x%x -> polling
-",
+        native_musb_log_printf("[EMMC-IRQ] attach intid=%u failed 0x%x -> polling\n",
                                kMsdc0SpiIntid, static_cast<unsigned>(irc));
       }
     }
