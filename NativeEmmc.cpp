@@ -636,9 +636,10 @@ static bool setClockConfig(uintptr_t base, uint32_t ckmod, uint32_t ckdiv, bool 
   if (hs400CkMode) {
     cfg |= MSDC_CFG_HS400_CK_MODE;
   }
-  cfg |= MSDC_CFG_CKPDN;
   write32(base, MSDC_CFG, cfg);
-  return waitClockStable(base);
+  bool stable = waitClockStable(base);
+  write32(base, MSDC_CFG, cfg | MSDC_CFG_CKPDN);
+  return stable;
 }
 
 static void setDataTimeout(uintptr_t base, uint32_t dtoc)
@@ -778,7 +779,7 @@ struct EmmcSpeedResult {
 
 static bool verify4kRead(uintptr_t base, const uint8_t *refBuf)
 {
-  uint8_t testBuf[4096] = {};
+  static uint8_t testBuf[4096];
   uint32_t fail = 0;
   return readBlocks(base, kUserdataLba, 8, testBuf, &fail) &&
          memcmp(refBuf, testBuf, sizeof(testBuf)) == 0;
@@ -790,7 +791,7 @@ static bool verify4kRead(uintptr_t base, const uint8_t *refBuf)
 static EmmcSpeedResult upgradeEmmcSpeed(uintptr_t base, uintptr_t top)
 {
   EmmcSpeedResult res = { "SDR50", 0, 0, 0, 0, false };
-  uint8_t refBuf[4096] = {};
+  static uint8_t refBuf[4096];
   uint32_t fail = 0;
   if (!readBlocks(base, kUserdataLba, 8, refBuf, &fail)) {
     return res;
@@ -807,7 +808,7 @@ static EmmcSpeedResult upgradeEmmcSpeed(uintptr_t base, uintptr_t top)
   uint32_t modePref = 0;
   (void)PE_parse_boot_argn("emmc-mode", &modePref, sizeof(modePref));
 
-  uint8_t extCsd[512] = {};
+  static uint8_t extCsd[512];
   if (readSingleBlockCmd(base, 8U, 0U, 512U, extCsd)) {
     res.extCsdType = extCsd[196];
   } else {
@@ -822,7 +823,7 @@ static EmmcSpeedResult upgradeEmmcSpeed(uintptr_t base, uintptr_t top)
     setDataTimeout(base, 0x50U);
     if (sendSwitch(base, 185, 2, nullptr) && setClockConfig(base, 0U, 0U, false)) {
       uint32_t passMask = 0U;
-      uint8_t tuneBuf[128] = {};
+      static uint8_t tuneBuf[128];
       for (uint32_t d = 0; d < 32U; ++d) {
         uint32_t tc = (origTopCtrl & ~TOP_PAD_DAT_RD_RXDLY_MASK) |
                       TOP_DELAY_EN | TOP_PAD_DAT_RD_RXDLY_SEL |
@@ -1724,7 +1725,7 @@ bool NativeEmmc::startRoot(IOService *provider)
     bool ddrOk = speed.ddr;
 
     uint32_t pioUs = 0, pioKBs = 0, pioFail = 0;
-    uint8_t refHead[4096] = {};
+    static uint8_t refHead[4096];
     bool haveRef = false;
     uint8_t *benchBuf = static_cast<uint8_t *>(IOMalloc(kTransferBytes));
     if (benchBuf) {
