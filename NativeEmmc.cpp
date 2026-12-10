@@ -95,9 +95,7 @@ constexpr uint32_t TOP_PAD_CMD_RXDLY_MASK = 0x1fU << TOP_PAD_CMD_RXDLY_SHIFT;
 constexpr uint32_t TOP_PAD_CMD_RD_RXDLY_SEL = 1U << 11;
 
 constexpr uint32_t PAD_DS_DLY_SEL = 1U << 16;
-constexpr uint32_t PAD_DS_DLY2_SEL = 1U << 15;
 constexpr uint32_t PAD_DS_DLY1_SHIFT = 10;
-constexpr uint32_t PAD_DS_DLY1_MASK = 0x1fU << PAD_DS_DLY1_SHIFT;
 constexpr uint32_t PAD_DS_DLY3_MASK = 0x1fU;
 // Board-calibrated hs400-ds-delay from merlinx.dts (PAD_DS_DLY_SEL=1, DLY1=10, DLY3=20).
 constexpr uint32_t kMerlinxHs400DsDelay = 0x12814U;
