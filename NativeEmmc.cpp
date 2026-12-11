@@ -1104,7 +1104,7 @@ static bool readBlocksDma(uintptr_t base, uint64_t lba, uint32_t blocks,
 
   bool completed = false;
   const bool useIrq = (__atomic_load_n(&gIrqReady, __ATOMIC_ACQUIRE) != 0U) &&
-                      (gIrqLock != nullptr) && (blocks >= 8U);
+                      (gIrqLock != nullptr) && (blocks >= 32U);
   const uint32_t kFastSpins = 40U;
   for (unsigned i = 0; i < kMaxPolls; ++i) {
     status = read32(base, MSDC_INT);
@@ -1141,7 +1141,7 @@ static bool readBlocksDma(uintptr_t base, uint64_t lba, uint32_t blocks,
         if (waitRes == THREAD_AWAKENED ||
             __atomic_load_n(&gIrqSeq, __ATOMIC_ACQUIRE) != seqBefore) {
           uint32_t w = __atomic_add_fetch(&gIrqWakeups, 1U, __ATOMIC_RELAXED);
-          if (w == 1U || (w % 2000U) == 0U) {
+          if (w == 1U || (w % 50000U) == 0U) {
             if (native_musb_log_printf) {
               native_musb_log_printf("[EMMC-IRQ] wakeup active intid=%u count=%u wakeups=%u\n",
                                      kMsdc0SpiIntid,
